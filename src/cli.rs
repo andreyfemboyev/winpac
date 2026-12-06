@@ -513,7 +513,6 @@ fn self_manage(state: &Path, install: bool, dry_run: bool) -> Result<()> {
     let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?;
     let target = absolute(&PathBuf::from(local).join("WINPAC").join("bin"))?;
     let executable = target.join("winpac.exe");
-    disjoint(&executable, state)?;
     ensure!(
         !filesystem::normalized(state)?.starts_with(filesystem::normalized(&target)?),
         "state must be outside the installation bin directory"

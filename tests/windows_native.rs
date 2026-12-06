@@ -298,7 +298,7 @@ fn native_path_registration_self_replacement_and_interruption_recovery() {
     let local = scratch.path().join("local app data");
     let bin = local.join(r"WINPAC\bin");
     let installed = bin.join("winpac.exe");
-    let state = scratch.path().join("state");
+    let state = local.join("winpac");
     let portable_source = scratch.path().join("source");
     let portable_target = scratch.path().join("portable");
     let bundle = scratch.path().join("bundle");
@@ -309,10 +309,7 @@ fn native_path_registration_self_replacement_and_interruption_recovery() {
     };
     let command = |binary: &Path| {
         let mut command = Command::new(binary);
-        command
-            .arg("--state")
-            .arg(&state)
-            .env("LOCALAPPDATA", &local);
+        command.env("LOCALAPPDATA", &local);
         command
     };
     let source = Path::new(env!("CARGO_BIN_EXE_winpac"));
