@@ -304,11 +304,11 @@ impl Bundle {
 pub fn executable_directory(app: &Application, target: &Path) -> Result<std::path::PathBuf> {
     let entry = app.portable_entry.context("missing portable entry point")?;
     let relative = filesystem::relative(entry)?;
-    Ok(target.join(
-        relative
-            .parent()
-            .context("missing portable binary parent")?,
-    ))
+    Ok(target
+        .join(relative)
+        .parent()
+        .context("missing portable binary parent")?
+        .to_path_buf())
 }
 
 pub fn export(
