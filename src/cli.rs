@@ -1,13 +1,18 @@
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use clap::{ArgAction, Parser, Subcommand};
+use std::path::{Path, PathBuf};
 use winpac::filesystem::{absolute, disjoint};
 use winpac::{
-    discovery, filesystem, migration,
+    discovery, filesystem, migration, output,
     package::{self, Bundle, Kind},
     platform,
     transaction::{self, Journal},
+    user_path::{Action, Request},
 };
+
+macro_rules! line {
+    ($($arg:tt)*) => { output::data(format_args!("{}\n", format_args!($($arg)*))) }
+}
 
 #[derive(Parser)]
 #[command(
@@ -17,6 +22,15 @@ use winpac::{
 struct Cli {
     #[arg(long, global = true)]
     state: Option<PathBuf>,
+    /// Suppress all console output.
+    #[arg(long, global = true, conflicts_with_all = ["quiet", "verbose"])]
+    silent: bool,
+    /// Show errors, final summaries, and requested command output.
+    #[arg(long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
+    /// Show per-file audit details. Use -vv for diagnostics.
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    verbose: u8,
     #[command(subcommand)]
     command: Command,
 }
@@ -101,6 +115,19 @@ enum Command {
         /// Print a PowerShell activation script for a cached bundle.
         #[arg(long)]
         activation: bool,
+        /// Skip automatic Windows user PATH registration.
+        #[arg(long, conflicts_with = "activation")]
+        no_path: bool,
+    },
+    /// Install this executable for the current Windows user and register it in PATH.
+    SelfInstall {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the managed WINPAC executable and its owned user PATH entry.
+    SelfUninstall {
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Remove files tracked by a portable installation transaction.
     Remove {
@@ -118,8 +145,35 @@ enum Command {
     Doctor,
 }
 
-pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+pub fn run() -> std::process::ExitCode {
+    let silent = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--silent");
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if !silent {
+                let _ = error.print();
+            }
+            return std::process::ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
+        }
+    };
+    output::configure(output::Mode {
+        silent: cli.silent,
+        quiet: cli.quiet,
+        verbosity: cli.verbose,
+    });
+    match execute(cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            output::error(format_args!("winpac: {error:#}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute(cli: Cli) -> Result<()> {
     let state = absolute(&match cli.state {
         Some(state) => state,
         None => platform::state_directory()?,
@@ -128,30 +182,30 @@ pub fn run() -> Result<()> {
     match cli.command {
         Command::Scan { system, profile } => {
             for (name, evidence) in discovery::scan(system.as_deref(), profile.as_deref())? {
-                println!("{name}\t{evidence}");
+                line!("{name}\t{evidence}");
             }
         }
         Command::List { cached: true } => {
             for bundle in package::list_cache(&cache)? {
-                println!("{}\t{}", bundle.id, bundle.app.id);
+                line!("{}\t{}", bundle.id, bundle.app.id);
             }
         }
         Command::List { cached: false } => {
             for app in discovery::APPLICATIONS {
-                println!("{}\t{}", app.id, app.name);
+                line!("{}\t{}", app.id, app.name);
             }
         }
         Command::Info { app } => {
             let app = discovery::application(&app)?;
-            println!("{} ({})", app.name, app.id);
+            line!("{} ({})", app.name, app.id);
             for path in app.config.iter().chain(app.config_trees) {
-                println!("  profile: {path}");
+                line!("  profile: {path}");
             }
             for path in app.markers {
-                println!("  detection: {path}");
+                line!("  detection: {path}");
             }
             if let Some(entry) = app.portable_entry {
-                println!("  portable entry point: {entry}");
+                line!("  portable entry point: {entry}");
             }
         }
         Command::Migrate {
@@ -166,6 +220,7 @@ pub fn run() -> Result<()> {
             let target = absolute(&target)?;
             disjoint(&source, &target)?;
             disjoint(&source, &state)?;
+            prepare(&format!("migrate:{}", app.id), &source, &target);
             let entries = migration::profile(app, &source)?;
             deploy(
                 &state,
@@ -174,7 +229,7 @@ pub fn run() -> Result<()> {
                 entries,
                 overwrite,
                 dry_run,
-                false,
+                None,
             )?;
         }
         Command::Export {
@@ -190,6 +245,7 @@ pub fn run() -> Result<()> {
             let source = absolute(&source)?;
             let destination = absolute(&bundle)?;
             disjoint(&source, &destination)?;
+            prepare(&format!("export:{}", app.id), &source, &destination);
             let mut variables = environment
                 .as_deref()
                 .map(absolute)
@@ -211,7 +267,7 @@ pub fn run() -> Result<()> {
             } else {
                 Kind::Profile
             };
-            println!(
+            line!(
                 "{}",
                 package::export(app, kind, &source, &destination, variables, path_entries)?
             );
@@ -235,14 +291,15 @@ pub fn run() -> Result<()> {
                 );
             }
             if cache_only {
+                prepare("import cache", &root, &cache);
                 disjoint(&root, &state)?;
                 let _lock = Journal::open(&state)?;
                 bundle.cache(&cache)?;
-                println!("{}", bundle.id);
+                line!("{}", bundle.id);
             } else {
                 let target = absolute(&target.context("missing import target")?)?;
                 if activation {
-                    print!("{}", bundle.activation(&target)?);
+                    output::data(format_args!("{}", bundle.activation(&target)?));
                 } else {
                     ensure!(
                         bundle.kind == Kind::Profile,
@@ -250,6 +307,7 @@ pub fn run() -> Result<()> {
                     );
                     disjoint(&root, &state)?;
                     disjoint(&root, &target)?;
+                    prepare(&format!("import:{}", bundle.app.id), &root, &target);
                     deploy(
                         &state,
                         &target,
@@ -257,7 +315,7 @@ pub fn run() -> Result<()> {
                         bundle.entries,
                         overwrite,
                         dry_run,
-                        false,
+                        None,
                     )?;
                 }
             }
@@ -267,6 +325,7 @@ pub fn run() -> Result<()> {
             target,
             dry_run,
             activation,
+            no_path,
         } => {
             let bundle = package::cached(&cache, &id)?;
             let target = absolute(&target)?;
@@ -275,10 +334,23 @@ pub fn run() -> Result<()> {
                 "install requires a portable bundle"
             );
             if activation {
-                print!("{}", bundle.activation(&target)?);
+                output::data(format_args!("{}", bundle.activation(&target)?));
             } else {
                 bundle.check_runtime()?;
                 disjoint(&target, &state)?;
+                prepare(
+                    &format!("install:{}", bundle.app.id),
+                    &cache.join(&id),
+                    &target,
+                );
+                let path = if cfg!(windows) && !no_path {
+                    Some(Request::new(
+                        &package::executable_directory(bundle.app, &target)?,
+                        Action::Add,
+                    )?)
+                } else {
+                    None
+                };
                 deploy(
                     &state,
                     &target,
@@ -286,10 +358,12 @@ pub fn run() -> Result<()> {
                     bundle.entries,
                     false,
                     dry_run,
-                    true,
+                    path,
                 )?;
             }
         }
+        Command::SelfInstall { dry_run } => self_manage(&state, true, dry_run)?,
+        Command::SelfUninstall { dry_run } => self_manage(&state, false, dry_run)?,
         Command::Remove {
             app,
             target,
@@ -308,31 +382,50 @@ pub fn run() -> Result<()> {
                 Journal::open(&state)?
             };
             let changes = journal.removal_plan(app.id, &target)?;
+            let path = if cfg!(windows) {
+                Some(Request::new(
+                    &package::executable_directory(app, &target)?,
+                    Action::Remove,
+                )?)
+            } else {
+                None
+            };
+            prepare(&format!("remove:{}", app.id), &target, &target);
             if dry_run {
+                preview_path(path.as_ref());
                 for line in transaction::preview_removal(&target, &changes) {
-                    println!("{line}");
+                    line!("{line}");
                 }
             } else {
-                print_id(journal.apply(&format!("remove:{}", app.id), &target, changes)?);
+                print_id(journal.apply_with_path(
+                    &format!("remove:{}", app.id),
+                    &target,
+                    changes,
+                    path,
+                )?);
             }
         }
-        Command::Rollback { id } => Journal::open_existing(&state)?
-            .context("no transaction database")?
-            .rollback(&id)?,
+        Command::Rollback { id } => {
+            output::status(format_args!("Preparing rollback {id}"));
+            Journal::open_existing(&state)?
+                .context("no transaction database")?
+                .rollback(&id)?;
+            output::error(format_args!("Rollback complete, transaction {id}"));
+        }
         Command::Logs { id } => {
             if let Some(journal) = Journal::open_existing(&state)? {
                 for line in journal.log_lines(id.as_deref())? {
-                    println!("{line}");
+                    line!("{line}");
                 }
             } else {
                 ensure!(id.is_none(), "unknown transaction ID");
-                println!("No transactions recorded");
+                line!("No transactions recorded");
             }
         }
         Command::Doctor => {
             if let Some(journal) = Journal::open_existing(&state)? {
                 journal.check()?;
-                println!("SQLite integrity check passed");
+                line!("SQLite integrity check passed");
                 let interrupted = journal.interrupted()?;
                 ensure!(
                     interrupted.is_empty(),
@@ -341,8 +434,8 @@ pub fn run() -> Result<()> {
                 );
             }
             let bundles = package::list_cache(&cache)?;
-            println!("Verified {} cached bundles", bundles.len());
-            println!("No interrupted operations");
+            line!("Verified {} cached bundles", bundles.len());
+            line!("No interrupted operations");
         }
     }
     Ok(())
@@ -355,7 +448,7 @@ fn deploy(
     entries: Vec<migration::FileEntry>,
     overwrite: bool,
     dry_run: bool,
-    require_empty: bool,
+    path: Option<Request>,
 ) -> Result<()> {
     for entry in &entries {
         disjoint(&target.join(filesystem::relative(&entry.relative)?), state)?;
@@ -365,7 +458,7 @@ fn deploy(
     } else {
         Some(Journal::open(state)?)
     };
-    if require_empty && filesystem::inspect(target)?.is_some() {
+    if operation.starts_with("install:") && filesystem::inspect(target)?.is_some() {
         filesystem::directory(target)?;
         ensure!(
             std::fs::read_dir(target)?.next().is_none(),
@@ -374,13 +467,123 @@ fn deploy(
     }
     let changes = transaction::plan(target, entries, overwrite, dry_run)?;
     if let Some(mut journal) = journal {
-        print_id(journal.apply(operation, target, changes)?);
+        if path.is_none() {
+            print_id(journal.apply(operation, target, changes)?);
+        } else {
+            print_id(journal.apply_with_path(operation, target, changes, path)?);
+        }
+    } else {
+        preview_path(path.as_ref());
     }
     Ok(())
 }
 
 fn print_id(id: Option<String>) {
     if let Some(id) = id {
-        println!("{id}");
+        line!("{id}");
+    } else {
+        output::error(format_args!("No changes needed"));
     }
+}
+
+fn prepare(operation: &str, source: &Path, target: &Path) {
+    output::status(format_args!(
+        "Preparing {operation} | source: {} | destination: {}",
+        source.display(),
+        target.display()
+    ));
+}
+
+fn preview_path(request: Option<&Request>) {
+    if let Some(request) = request {
+        let action = match request.action {
+            Action::Add => "register if absent",
+            Action::Remove => "remove if owned",
+        };
+        line!("user PATH: {action} {}", request.directory);
+    }
+}
+
+fn self_manage(state: &Path, install: bool, dry_run: bool) -> Result<()> {
+    ensure!(
+        cfg!(windows),
+        "self-install and self-uninstall require native Windows"
+    );
+    const OWNER: &str = "winpac-self";
+    let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?;
+    let target = absolute(&PathBuf::from(local).join("WINPAC").join("bin"))?;
+    let executable = target.join("winpac.exe");
+    disjoint(&executable, state)?;
+    ensure!(
+        !filesystem::normalized(state)?.starts_with(filesystem::normalized(&target)?),
+        "state must be outside the installation bin directory"
+    );
+
+    let action = if install { Action::Add } else { Action::Remove };
+    let path = Request::new(&target, action)?;
+    let mut journal = if dry_run {
+        Journal::open_read_only(state)?
+    } else if install {
+        Some(Journal::open(state)?)
+    } else {
+        Journal::open_existing(state)?
+    };
+    let active = journal
+        .as_ref()
+        .map(|journal| journal.installed_id(OWNER, &target))
+        .transpose()?
+        .flatten();
+    let existing = filesystem::inspect(&executable)?.is_some();
+    ensure!(
+        !existing || active.is_some(),
+        "unmanaged executable at {}; move it before running this command",
+        executable.display()
+    );
+
+    let (kind, changes) = if install {
+        let source = absolute(&std::env::current_exe()?)?;
+        prepare("self-install", &source, &executable);
+        if existing {
+            // Validate ownership and contents before permitting a replacement.
+            journal
+                .as_ref()
+                .context("missing installation journal")?
+                .removal_plan(OWNER, &target)?;
+        }
+        let sha256 = filesystem::fingerprint(&source)?.context("running executable is missing")?;
+        let entries = vec![migration::FileEntry {
+            relative: "winpac.exe".to_owned(),
+            source,
+            sha256,
+        }];
+        (
+            "install:winpac-self",
+            transaction::plan(&target, entries, existing, dry_run)?,
+        )
+    } else {
+        prepare("self-uninstall", &executable, &target);
+        let changes = if existing {
+            journal
+                .as_ref()
+                .context("missing installation journal")?
+                .removal_plan(OWNER, &target)?
+        } else {
+            Vec::new()
+        };
+        if dry_run {
+            for line in transaction::preview_removal(&target, &changes) {
+                line!("{line}");
+            }
+        }
+        ("remove:winpac-self", changes)
+    };
+
+    if dry_run {
+        preview_path(Some(&path));
+    } else if let Some(journal) = &mut journal {
+        print_id(journal.apply_with_path(kind, &target, changes, Some(path))?);
+    } else {
+        print_id(None);
+    }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use crate::{discovery_marker, filesystem, platform};
+use crate::{discovery_marker, filesystem, output, platform};
 use anyhow::Result;
 use std::path::Path;
 
@@ -135,11 +135,11 @@ pub fn scan(system: Option<&Path>, profile: Option<&Path>) -> Result<Vec<(String
                 match evidence {
                     Ok(true) => found.push((app.id.to_owned(), candidate.display().to_string())),
                     Ok(false) => {}
-                    Err(error) => eprintln!(
+                    Err(error) => output::error(format_args!(
                         "scan: skipped {} candidate {}: {error:#}",
                         app.id,
                         candidate.display()
-                    ),
+                    )),
                 }
             }
         }

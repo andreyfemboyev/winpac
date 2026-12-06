@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.99.1-x86_64-pc-windows-msvc --profile minimal
-      - run: .\scripts\windows-release.ps1 -Toolchain 1.99.1-x86_64-pc-windows-msvc
+      - run: .\scripts\windows-release.ps1 -Toolchain 1.99.1-x86_64-pc-windows-msvc -ValidateUserPath
       - uses: actions/upload-artifact@v4
         with:
           name: winpac-windows-x86_64

@@ -144,7 +144,10 @@ fn portable_bundle_cache_install_remove_and_recover() {
     );
     fs::remove_dir_all(&bundle).unwrap();
     let target_str = target.to_str().unwrap();
-    let install = ok(run(&state, &["install", id.trim(), "--target", target_str]));
+    let install = ok(run(
+        &state,
+        &["install", id.trim(), "--target", target_str, "--no-path"],
+    ));
     let executable = target.join("node.exe");
     assert_eq!(fs::read(&executable).unwrap(), windows_image(0x8664));
     let remove = ok(run(&state, &["remove", "node", "--target", target_str]));
@@ -378,4 +381,51 @@ fn discovery_follows_relative_executable_markers_without_accepting_escaping_link
     assert!(output.contains("node\t"));
     assert!(!output.contains("rustc.exe"));
     assert!(!state.exists());
+}
+
+#[test]
+fn silent_quiet_and_verbose_preserve_status_and_journal() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    let target = scratch.path().join("target");
+    let state = scratch.path().join("state");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join(".gitconfig"), "fixture").unwrap();
+    let args = [
+        "migrate",
+        "git",
+        "--source",
+        source.to_str().unwrap(),
+        "--target",
+        target.to_str().unwrap(),
+    ];
+    let mut silent = args.to_vec();
+    silent.push("--silent");
+    let result = run(&state, &silent);
+    assert!(result.status.success());
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    let logs = ok(run(&state, &["logs"]));
+    assert!(logs.contains("applied"));
+    assert!(logs.contains(".gitconfig"));
+    let invalid = run(&state, &["--silent", "not-a-command"]);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty() && invalid.stderr.is_empty());
+
+    let other = scratch.path().join("other");
+    let mut quiet = args.to_vec();
+    quiet[5] = other.to_str().unwrap();
+    quiet.push("--quiet");
+    let result = run(&state, &quiet);
+    assert!(result.status.success());
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(message.contains("transaction"));
+    assert!(!message.contains("[1/1]"));
+    let diagnostic = scratch.path().join("diagnostic");
+    quiet[5] = diagnostic.to_str().unwrap();
+    quiet[6] = "-vv";
+    let result = run(&state, &quiet);
+    assert!(result.status.success());
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(message.contains("sha256"));
+    assert!(message.contains("ETA"));
 }

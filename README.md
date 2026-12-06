@@ -33,7 +33,34 @@ From WSL, call the same script through Windows PowerShell. The staging directory
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/scripts/windows-release.ps1")"
 ```
 
-The script writes `target/windows-release/winpac.exe` and a SHA-256 sidecar after the native tests pass. The tests exercise live Registry discovery using read-only queries, temporary Windows profiles, NTFS junction rejection, interruption and rollback, and PowerShell session activation. The Windows CI job uploads both release files.
+The script writes `target/windows-release/winpac.exe` and a SHA-256 sidecar after the native tests pass. The tests exercise live Registry discovery using read-only queries, temporary Windows profiles, NTFS junction rejection, interruption and rollback, and PowerShell session activation. The Windows CI job runs the user PATH and self-install integration test against its disposable Windows account before uploading both release files.
+
+## Install WINPAC for your Windows user
+
+Run the downloaded Windows executable from PowerShell.
+
+```powershell
+.\winpac.exe self-install
+winpac self-uninstall
+```
+
+Self-install deploys to `%LOCALAPPDATA%\WINPAC\bin\winpac.exe` and registers that directory in your Windows user PATH. It uses HKCU and does not request elevation. Open a new terminal to pick up the change. Run self-install again to upgrade a journaled WINPAC installation. WINPAC refuses to replace an unmanaged executable, even if it has the same bytes. Use the same state directory for upgrades, removal, and rollback.
+
+Supported portable installs on Windows register their executable directory by default. Use `install --no-path` to opt out. WINPAC preserves the spelling, order, and Registry type of existing PATH entries and registers no duplicate for a normalized match. Removal only removes one entry previously added by WINPAC for that installation. Custom bundle environment variables still use session activation.
+
+File and PATH changes are journaled together. The Windows Registry update commits atomically and broadcasts an environment change. Rollback restores the prior PATH value, including its type or absence. If PATH was edited afterwards, rollback refuses to overwrite the edit. On Windows, self-removal moves a running executable aside within the installation volume. Recovery files can remain for rollback.
+
+### Output modes
+
+| Option | Output |
+| --- | --- |
+| Default | Operation, source and destination, progress, transfer rate, ETA, and final statistics |
+| `--quiet` | Errors, the final summary, and requested command output such as a transaction ID |
+| `--silent` | No console output, with exit codes and transaction logging retained |
+| `-v` or `--verbose` | Per-file audit details including SHA-256 |
+| `-vv` | Detailed source and destination diagnostics |
+
+Progress and summaries go to stderr. Data such as transaction IDs, bundle IDs, and generated activation scripts remain on stdout. Preview file and PATH operations with `--dry-run`, which leaves both unchanged.
 
 ## Migrate a Windows profile
 
@@ -97,7 +124,7 @@ Hashes detect changes and corruption. The cache ID is the SHA-256 of the bundle 
 
 ### Environment variables and PATH
 
-Use `export --env NAME` to capture a named variable from the current process or `export --environment variables.json` to provide selected values for an offline profile. Repeat `--env` for several names. The JSON file is a string-to-string object, for example `{"NODE_EXTRA_CA_CERTS":"C:\\Certificates\\dev-ca.pem"}`. Values are literal, so use destination paths where appropriate. Supply target-relative directories with repeated `--path-entry` options. Portable packages automatically include their executable's directory.
+Use `export --env NAME` to capture a named variable from the current process or `export --environment variables.json` to provide selected values for an offline profile. Repeat `--env` for several names. The JSON file is a string-to-string object, for example `{"NODE_EXTRA_CA_CERTS":"C:\\Certificates\\dev-ca.pem"}`. Values are literal, so use destination paths where appropriate. Supply target-relative directories with repeated `--path-entry` options. Portable packages automatically include their executable's directory in the activation script.
 
 Generate a script, review it, then dot-source it in the PowerShell terminal where you want the environment.
 

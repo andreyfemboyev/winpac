@@ -2,7 +2,8 @@ param(
     [string] $Toolchain = 'stable-x86_64-pc-windows-msvc',
     [string] $OutputDirectory,
     [switch] $Offline,
-    [switch] $SkipTests
+    [switch] $SkipTests,
+    [switch] $ValidateUserPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,6 +54,10 @@ try {
         if (!$SkipTests) {
             & rustup.exe run $Toolchain cargo test @cargoArgs
             if ($LASTEXITCODE -ne 0) { throw 'Native Windows release tests failed.' }
+            if ($ValidateUserPath) {
+                & rustup.exe run $Toolchain cargo test @cargoArgs --test windows_native -- --ignored
+                if ($LASTEXITCODE -ne 0) { throw 'Native user PATH tests failed.' }
+            }
         }
         $binary = Join-Path $env:CARGO_TARGET_DIR "$target\release\winpac.exe"
         & $binary --version

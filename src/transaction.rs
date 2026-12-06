@@ -1,4 +1,9 @@
-use crate::{filesystem, migration::FileEntry};
+use crate::{
+    filesystem,
+    migration::FileEntry,
+    output,
+    user_path::{self, Action, Registry, Request, Value},
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
@@ -12,6 +17,7 @@ pub struct Change {
     old: Option<String>,
     new: Option<String>,
     source: Option<PathBuf>,
+    bytes: u64,
 }
 
 pub fn plan(
@@ -25,7 +31,10 @@ pub fn plan(
         let path = target.join(filesystem::relative(&entry.relative)?);
         let old = filesystem::fingerprint(&path)?;
         if old.as_deref() == Some(&entry.sha256) {
-            eprintln!("unchanged {}", path.display());
+            output::audit(
+                1,
+                format_args!("unchanged {} sha256={}", path.display(), entry.sha256),
+            );
             continue;
         }
         let action = if old.is_none() {
@@ -36,7 +45,11 @@ pub fn plan(
             "conflict"
         };
         if dry_run {
-            println!("{action} {} sha256={}", path.display(), entry.sha256);
+            output::data(format_args!(
+                "{action} {} sha256={}\n",
+                path.display(),
+                entry.sha256
+            ));
         } else {
             ensure!(
                 old.is_none() || overwrite,
@@ -44,7 +57,11 @@ pub fn plan(
                 path.display()
             );
         }
+        let bytes = filesystem::inspect(&entry.source)?
+            .context("source disappeared")?
+            .len();
         changes.push(Change {
+            bytes,
             relative: entry.relative,
             old,
             new: Some(entry.sha256),
@@ -74,11 +91,20 @@ struct Step {
     phase: String,
 }
 
+struct PathStep {
+    directory: String,
+    action: &'static str,
+    old: Option<Value>,
+    new: Option<Value>,
+}
+
 struct Locations {
     destination: PathBuf,
     work: PathBuf,
     stage: PathBuf,
     backup: PathBuf,
+    retired: PathBuf,
+    discarded: PathBuf,
 }
 
 impl Locations {
@@ -90,6 +116,8 @@ impl Locations {
             destination,
             stage: work.join("stage"),
             backup: work.join("backup"),
+            retired: work.join("retired"),
+            discarded: work.join("discarded"),
             work,
         })
     }
@@ -112,6 +140,11 @@ impl Journal {
                  operation TEXT NOT NULL REFERENCES operations(id), number INTEGER NOT NULL,
                  relative TEXT NOT NULL, old TEXT, new TEXT, phase TEXT NOT NULL DEFAULT 'pending',
                  PRIMARY KEY(operation, number)
+             );
+             CREATE TABLE IF NOT EXISTS path_steps (
+                 operation TEXT PRIMARY KEY REFERENCES operations(id), directory TEXT NOT NULL,
+                 directory_key TEXT NOT NULL, owner TEXT NOT NULL, action TEXT NOT NULL,
+                 old TEXT NOT NULL, new TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'pending'
              );
              CREATE TABLE IF NOT EXISTS events (
                  number INTEGER PRIMARY KEY, operation TEXT NOT NULL REFERENCES operations(id),
@@ -219,7 +252,23 @@ impl Journal {
         target: &Path,
         changes: Vec<Change>,
     ) -> Result<Option<String>> {
-        if changes.is_empty() {
+        self.apply_with_path(kind, target, changes, None)
+    }
+
+    pub fn apply_with_path(
+        &mut self,
+        kind: &str,
+        target: &Path,
+        changes: Vec<Change>,
+        request: Option<Request>,
+    ) -> Result<Option<String>> {
+        let registry = request.as_ref().map(|_| Registry::open()).transpose()?;
+        let owner = kind.split_once(':').map_or(kind, |(_, package)| package);
+        let path_step = match (&registry, request) {
+            (Some(registry), Some(request)) => self.plan_path(registry, owner, request)?,
+            _ => None,
+        };
+        if changes.is_empty() && path_step.is_none() {
             return Ok(None);
         }
         let unfinished = self.interrupted()?;
@@ -243,11 +292,39 @@ impl Journal {
                 params![id, index as i64, change.relative, change.old, change.new],
             )?;
         }
+        if let Some(step) = &path_step {
+            sql.execute(
+                "INSERT INTO path_steps(operation,directory,directory_key,owner,action,old,new)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    id,
+                    step.directory,
+                    user_path::key(&step.directory),
+                    owner,
+                    step.action,
+                    serde_json::to_string(&step.old)?,
+                    serde_json::to_string(&step.new)?
+                ],
+            )?;
+        }
         sql.commit()?;
-        let result = (|| {
+        let mut progress = output::Progress::new(
+            changes.len(),
+            changes.iter().map(|change| change.bytes).sum(),
+        );
+        let self_operation = is_self_operation(kind);
+        let result: Result<()> = (|| {
             self.event(&id, "started")?;
             for (index, change) in changes.iter().enumerate() {
-                eprintln!("[{}/{}] {}", index + 1, changes.len(), change.relative);
+                progress.next(index, &change.relative);
+                output::audit(
+                    2,
+                    format_args!(
+                        "  source: {:?}, destination: {:?}",
+                        change.source,
+                        target.join(&change.relative)
+                    ),
+                );
                 let step = Step {
                     number: index as i64,
                     relative: change.relative.clone(),
@@ -255,21 +332,32 @@ impl Journal {
                     new: change.new.clone(),
                     phase: String::new(),
                 };
-                self.apply_step(&id, target, &step, change.source.as_deref())?;
+                self.apply_step(&id, target, &step, change.source.as_deref(), self_operation)?;
+                progress.transferred(change.bytes);
+                let audit = format!(
+                    "applied {:?} source={:?} old_sha256={:?} new_sha256={:?}",
+                    step.relative, change.source, step.old, step.new
+                );
+                output::audit(1, format_args!("  {audit}"));
+                self.event(&id, &audit)?;
+            }
+            if let (Some(registry), Some(step)) = (&registry, &path_step) {
+                self.path_phase(&id, "prepared")?;
+                registry.replace(&step.old, &step.new)?;
                 self.event(
                     &id,
-                    &format!(
-                        "applied {:?} old={:?} new={:?}",
-                        step.relative, step.old, step.new
-                    ),
+                    &format!("user PATH {} {:?}", step.action, step.directory),
                 )?;
             }
-            self.event(&id, "finished applying changes")?;
-            self.status(&id, "complete")
+            let stats = progress.statistics();
+            self.event(&id, &format!("finished applying changes: {stats}"))?;
+            self.status(&id, "complete")?;
+            output::error(format_args!("{kind} complete: {stats}, transaction {id}"));
+            Ok(())
         })();
         if let Err(error) = result {
             let _ = self.event(&id, &format!("failed: {error:#}"));
-            match self.rollback(&id) {
+            match self.rollback_with_registry(&id, registry.as_ref()) {
                 Ok(()) => {
                     return Err(error)
                         .context(format!("operation {id} failed and was rolled back"));
@@ -289,6 +377,7 @@ impl Journal {
         target: &Path,
         step: &Step,
         source: Option<&Path>,
+        self_operation: bool,
     ) -> Result<()> {
         let paths = Locations::new(target, id, step)?;
         ensure!(
@@ -337,7 +426,11 @@ impl Journal {
                     && filesystem::fingerprint(&paths.destination)? == step.old,
                 "destination changed after backup"
             );
-            filesystem::remove_file(&paths.destination)?;
+            if self_operation {
+                user_path::retire(&paths.destination, &paths.retired)?;
+            } else {
+                filesystem::remove_file(&paths.destination)?;
+            }
         }
         if step.new.is_some() {
             // Hard-link publication is atomic and refuses to replace an existing name.
@@ -352,16 +445,20 @@ impl Journal {
     }
 
     pub fn rollback(&self, id: &str) -> Result<()> {
+        self.rollback_with_registry(id, None)
+    }
+
+    fn rollback_with_registry(&self, id: &str, registry: Option<&Registry>) -> Result<()> {
         ensure!(
             id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "invalid transaction ID"
         );
-        let (target, status): (String, String) = self
+        let (target, status, kind): (String, String, String) = self
             .db
             .query_row(
-                "SELECT target,status FROM operations WHERE id=?1",
+                "SELECT target,status,kind FROM operations WHERE id=?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .context("unknown transaction ID")?;
@@ -378,8 +475,30 @@ impl Journal {
                 rollback_state(&paths, step)?;
             }
         }
+        let path = self.path_for_rollback(id)?;
+        let local_registry = if path.is_some() && registry.is_none() {
+            Some(Registry::open()?)
+        } else {
+            None
+        };
+        let registry = registry.or(local_registry.as_ref());
+        if let (Some(registry), Some((old, new))) = (registry, &path) {
+            let current = registry.read()?;
+            ensure!(
+                &current == old || &current == new,
+                "rollback conflict: user PATH changed after transaction {id}"
+            );
+        }
         self.status(id, "rolling_back")?;
         self.event(id, "rollback started")?;
+        if let (Some(registry), Some((old, new))) = (registry, &path) {
+            if &registry.read()? != old {
+                registry.replace(new, old)?;
+            }
+            self.path_phase(id, "undone")?;
+            self.event(id, "restored previous user PATH")?;
+        }
+        let self_operation = is_self_operation(&kind);
         for step in &steps {
             if step.phase == "pending" {
                 continue;
@@ -388,7 +507,11 @@ impl Journal {
             if step.phase == "prepared" {
                 let (published, original) = rollback_state(&paths, step)?;
                 if published {
-                    filesystem::remove_file(&paths.destination)?;
+                    if self_operation {
+                        user_path::retire(&paths.destination, &paths.discarded)?;
+                    } else {
+                        filesystem::remove_file(&paths.destination)?;
+                    }
                 }
                 if step.old.is_some() && !original {
                     fs::hard_link(&paths.backup, &paths.destination)?;
@@ -396,17 +519,32 @@ impl Journal {
                 }
             }
             self.phase(id, step.number, "undone")?;
-            for file in [&paths.stage, &paths.backup] {
+            let mut retained = false;
+            for file in [
+                &paths.stage,
+                &paths.backup,
+                &paths.retired,
+                &paths.discarded,
+            ] {
                 if let Some(metadata) = filesystem::inspect(file)? {
                     ensure!(
                         metadata.is_file(),
                         "unexpected transaction artifact: {}",
                         file.display()
                     );
-                    filesystem::remove_file(file)?;
+                    if let Err(error) = filesystem::remove_file(file) {
+                        if !self_operation {
+                            return Err(error);
+                        }
+                        retained = true;
+                        self.event(
+                            id,
+                            &format!("retained executable recovery file {:?}: {error:#}", file),
+                        )?;
+                    }
                 }
             }
-            if filesystem::inspect(&paths.work)?.is_some() {
+            if !retained && filesystem::inspect(&paths.work)?.is_some() {
                 fs::remove_dir(&paths.work)?;
                 filesystem::sync_parent(&paths.work)?;
             }
@@ -414,6 +552,89 @@ impl Journal {
         }
         self.event(id, "rollback finished")?;
         self.status(id, "rolled_back")
+    }
+
+    fn path_phase(&self, id: &str, phase: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE path_steps SET phase=?2 WHERE operation=?1",
+            params![id, phase],
+        )?;
+        Ok(())
+    }
+
+    fn plan_path(
+        &self,
+        registry: &Registry,
+        owner: &str,
+        request: Request,
+    ) -> Result<Option<PathStep>> {
+        let old = registry.read()?;
+        let (directory, action, new) = match request.action {
+            Action::Add => {
+                let Some(new) = user_path::add(&old, &request.directory, user_path::expand) else {
+                    return Ok(None);
+                };
+                (request.directory, "add", Some(new))
+            }
+            Action::Remove => {
+                let claim: Option<(String, String, String)> = self.db.query_row(
+                    "SELECT p.directory,p.action,p.old FROM path_steps p JOIN operations o ON o.id=p.operation
+                     WHERE o.status='complete' AND p.phase='prepared' AND p.directory_key=?1 AND p.owner=?2
+                     ORDER BY o.rowid DESC LIMIT 1",
+                    params![user_path::key(&request.directory), owner], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).optional()?;
+                let Some((directory, _, prior)) = claim.filter(|(_, action, _)| action == "add")
+                else {
+                    return Ok(None);
+                };
+                let Some(new) = user_path::remove(&old, &directory) else {
+                    return Ok(None);
+                };
+                let before_registration: Option<Value> = serde_json::from_str(&prior)?;
+                let clear = new.text.is_empty() && before_registration.is_none();
+                (directory, "remove", (!clear).then_some(new))
+            }
+        };
+        Ok(Some(PathStep {
+            directory,
+            action,
+            old,
+            new,
+        }))
+    }
+
+    fn path_for_rollback(&self, id: &str) -> Result<Option<(Option<Value>, Option<Value>)>> {
+        let snapshots: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT old,new FROM path_steps WHERE operation=?1 AND phase='prepared'",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((old, new)) = snapshots else {
+            return Ok(None);
+        };
+        let newer: Option<String> = self
+            .db
+            .query_row(
+                "SELECT o.id FROM path_steps p JOIN operations o ON o.id=p.operation
+             WHERE p.phase='prepared' AND o.status!='rolled_back'
+               AND o.rowid > (SELECT rowid FROM operations WHERE id=?1)
+             ORDER BY o.rowid DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(
+            newer.is_none(),
+            "roll back newer user PATH transaction {} first",
+            newer.unwrap_or_default()
+        );
+        Ok(Some((
+            serde_json::from_str(&old)?,
+            serde_json::from_str(&new)?,
+        )))
     }
 
     fn require_rollback_order(&self, id: &str, target: &Path, steps: &[Step]) -> Result<()> {
@@ -505,11 +726,12 @@ impl Journal {
         Ok(lines)
     }
 
-    pub fn removal_plan(&self, package: &str, target: &Path) -> Result<Vec<Change>> {
+    pub fn installed_id(&self, package: &str, target: &Path) -> Result<Option<String>> {
         let normalized = filesystem::normalized(target)?;
         let mut query = self.db.prepare(
-            "SELECT id,kind,target FROM operations WHERE kind IN (?1,?2)
-             AND status='complete' ORDER BY rowid DESC",
+            "SELECT id,kind,target FROM operations o WHERE kind IN (?1,?2)
+             AND status='complete' AND EXISTS (SELECT 1 FROM steps s WHERE s.operation=o.id)
+             ORDER BY rowid DESC",
         )?;
         let mut rows = query.query(params![
             format!("install:{package}"),
@@ -523,9 +745,15 @@ impl Journal {
                 break;
             }
         }
-        let (id, kind) =
-            installation.context("no installation transaction for this package and target")?;
-        ensure!(kind.starts_with("install:"), "package already removed");
+        Ok(installation
+            .filter(|(_, kind)| kind.starts_with("install:"))
+            .map(|(id, _)| id))
+    }
+
+    pub fn removal_plan(&self, package: &str, target: &Path) -> Result<Vec<Change>> {
+        let id = self
+            .installed_id(package, target)?
+            .context("no active installation transaction for this package and target")?;
         let mut changes = Vec::new();
         for step in self.steps(&id)? {
             let paths = Locations::new(target, &id, &step)?;
@@ -542,6 +770,7 @@ impl Journal {
                 old: step.new,
                 new: None,
                 source: None,
+                bytes: 0,
             });
         }
         Ok(changes)
@@ -554,6 +783,10 @@ impl Journal {
         ensure!(result == "ok", "SQLite integrity check: {result}");
         Ok(())
     }
+}
+
+fn is_self_operation(kind: &str) -> bool {
+    matches!(kind, "install:winpac-self" | "remove:winpac-self")
 }
 
 fn rollback_state(paths: &Locations, step: &Step) -> Result<(bool, bool)> {

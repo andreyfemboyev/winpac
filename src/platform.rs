@@ -42,10 +42,10 @@ pub fn registry_inventory() -> Result<Vec<(String, String)>> {
                 Err(error) => return Err(error.into()),
             };
             if !output.status.success() {
-                eprintln!(
+                crate::output::status(format_args!(
                     "Registry query unavailable for {hive} {view}: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
-                );
+                ));
                 continue;
             }
             succeeded = true;
@@ -191,10 +191,10 @@ pub fn check_runtime(imports: &std::collections::BTreeSet<String>) -> Result<()>
         );
     }
     #[cfg(not(windows))]
-    eprintln!(
+    crate::output::error(format_args!(
         "Verify these external DLL imports on the destination Windows system: {}",
         imports.iter().cloned().collect::<Vec<_>>().join(", ")
-    );
+    ));
     Ok(())
 }
 

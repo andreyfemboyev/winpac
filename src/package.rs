@@ -2,7 +2,7 @@ use crate::{
     discovery::{self, Application},
     filesystem,
     migration::{self, FileEntry},
-    pe, platform,
+    output, pe, platform,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -283,14 +283,7 @@ impl Bundle {
             .map(|entry| filesystem::relative(entry).map(|path| target.join(path)))
             .collect::<Result<Vec<_>>>()?;
         if self.kind == Kind::Portable {
-            let entry = self
-                .app
-                .portable_entry
-                .context("missing portable entry point")?;
-            let parent = Path::new(entry)
-                .parent()
-                .context("missing portable binary parent")?;
-            entries.push(target.join(parent));
+            entries.push(executable_directory(self.app, target)?);
         }
         ensure!(
             entries.is_empty() || cfg!(windows),
@@ -306,6 +299,16 @@ impl Bundle {
             .collect::<Result<Vec<_>>>()?;
         platform::activation(&entries, &self.manifest.environment)
     }
+}
+
+pub fn executable_directory(app: &Application, target: &Path) -> Result<std::path::PathBuf> {
+    let entry = app.portable_entry.context("missing portable entry point")?;
+    let relative = filesystem::relative(entry)?;
+    Ok(target.join(
+        relative
+            .parent()
+            .context("missing portable binary parent")?,
+    ))
 }
 
 pub fn export(
@@ -372,13 +375,31 @@ pub fn export(
 }
 
 fn write_bundle(directory: &Path, entries: &[FileEntry], bytes: &[u8]) -> Result<()> {
-    for (index, entry) in entries.iter().enumerate() {
+    let sizes = entries
+        .iter()
+        .map(|entry| {
+            Ok(filesystem::inspect(&entry.source)?
+                .context("bundle source disappeared")?
+                .len())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut progress = output::Progress::new(entries.len(), sizes.iter().sum());
+    for (index, (entry, bytes)) in entries.iter().zip(sizes).enumerate() {
         let target = directory
             .join("files")
             .join(filesystem::relative(&entry.relative)?);
         filesystem::create_directories(target.parent().context("bundle path needs a parent")?)?;
-        eprintln!("[{}/{}] {}", index + 1, entries.len(), entry.relative);
+        progress.next(index, &entry.relative);
         filesystem::copy_new(&entry.source, &target, &entry.sha256)?;
+        progress.transferred(bytes);
+        output::audit(
+            1,
+            format_args!("  verified {} sha256={}", entry.relative, entry.sha256),
+        );
+        output::audit(
+            2,
+            format_args!("  source: {:?}, destination: {:?}", entry.source, target),
+        );
     }
     let staged = directory.join(".manifest.pending");
     let mut file = OpenOptions::new()
@@ -392,6 +413,10 @@ fn write_bundle(directory: &Path, entries: &[FileEntry], bytes: &[u8]) -> Result
     fs::hard_link(&staged, &published)?;
     filesystem::sync_parent(&published)?;
     filesystem::remove_file(&staged)?;
+    output::error(format_args!(
+        "Bundle transfer complete: {}",
+        progress.statistics()
+    ));
     Ok(())
 }
 
