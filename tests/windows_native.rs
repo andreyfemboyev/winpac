@@ -246,7 +246,7 @@ fn migration_still_rejects_an_in_directory_file_symlink() {
 fn windows_user_path() -> Option<String> {
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command",
-            "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); if ($key -and $key.GetValueNames() -contains 'Path') { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Write($key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames') | ConvertTo-Json -Compress) }"])
+            "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); if ($key -and $key.GetValueNames() -contains 'Path') { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $json = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames') | ConvertTo-Json -Compress; [Console]::Write($json) }"])
         .output().unwrap();
     let value = stdout(output);
     if value.is_empty() {
