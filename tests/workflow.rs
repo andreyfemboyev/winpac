@@ -354,3 +354,28 @@ fn lists_supported_apps_and_manifest_details() {
     assert!(details.contains(".gitconfig"));
     assert!(!state.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn discovery_follows_relative_executable_markers_without_accepting_escaping_links() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let bin = profile.join(".cargo/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("rustup.exe"), "fixture").unwrap();
+    fs::write(profile.join(".npmrc"), "fund=false").unwrap();
+    let marker = bin.join("rustc.exe");
+    symlink("rustup.exe", &marker).unwrap();
+    let state = profile.join("unused-state");
+    let args = ["scan", "--profile", profile.to_str().unwrap()];
+    assert!(ok(run(&state, &args)).contains("rustc.exe"));
+    fs::remove_file(&marker).unwrap();
+    symlink("../../.npmrc", &marker).unwrap();
+    let result = run(&state, &args);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("escapes"));
+    let output = ok(result);
+    assert!(output.contains("node\t"));
+    assert!(!output.contains("rustc.exe"));
+    assert!(!state.exists());
+}

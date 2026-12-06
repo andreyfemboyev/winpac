@@ -138,3 +138,107 @@ fn killed_native_migration_is_detected_and_rolled_back() {
     assert_eq!(fs::read_dir(&fixture).unwrap().count(), 64);
     stdout(winpac(&state).arg("doctor").output().unwrap());
 }
+
+#[test]
+fn discovery_accepts_rustup_relative_symbolic_link() {
+    use std::os::windows::fs::symlink_file;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let bin = scratch.path().join(r".cargo\bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("rustup.exe"), "executable marker").unwrap();
+    symlink_file("rustup.exe", bin.join("rustc.exe")).unwrap();
+    assert_eq!(
+        fs::read_link(bin.join("rustc.exe")).unwrap(),
+        Path::new("rustup.exe")
+    );
+
+    let state = scratch.path().join("unused-state");
+    let result = stdout(
+        winpac(&state)
+            .args(["scan", "--profile"])
+            .arg(scratch.path())
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        result
+            .lines()
+            .any(|line| line.starts_with("rust\t") && line.ends_with("rustc.exe")),
+        "{result}"
+    );
+    assert!(!state.exists());
+}
+
+#[test]
+fn discovery_skips_unsafe_marker_links_and_continues() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = scratch.path().join("profile");
+    let bin = profile.join(r".cargo\bin");
+    let outside = profile.join(".cargo");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        outside.join("outside.exe"),
+        "outside the authorized bin directory",
+    )
+    .unwrap();
+    fs::write(profile.join(".npmrc"), "fund=false").unwrap();
+    let rustc = bin.join("rustc.exe");
+
+    let absolute = outside.join("outside.exe");
+    for (target, reason) in [
+        (absolute.to_str().unwrap(), "escapes"),
+        (r"..\outside.exe", "escapes"),
+        ("missing.exe", "dangling"),
+        ("rustc.exe", "circular"),
+        (r"redirect\outside.exe", "reparse"),
+    ] {
+        if target.starts_with("redirect") {
+            symlink_dir(&outside, bin.join("redirect")).unwrap();
+        }
+        symlink_file(target, &rustc).unwrap();
+        let result = winpac(&scratch.path().join("state"))
+            .args(["scan", "--profile"])
+            .arg(&profile)
+            .output()
+            .unwrap();
+        let warnings = String::from_utf8_lossy(&result.stderr).into_owned();
+        let output = stdout(result);
+        assert!(warnings.contains(reason), "{warnings}");
+        assert!(
+            !output.lines().any(|line| line.starts_with("rust\t")),
+            "{output}"
+        );
+        assert!(
+            output.lines().any(|line| line.starts_with("node\t")),
+            "{output}"
+        );
+        fs::remove_file(&rustc).unwrap();
+    }
+}
+
+#[test]
+fn migration_still_rejects_an_in_directory_file_symlink() {
+    use std::os::windows::fs::symlink_file;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    let target = scratch.path().join("target");
+    let state = scratch.path().join("state");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("config"), "in-directory file").unwrap();
+    symlink_file("config", source.join(".gitconfig")).unwrap();
+    let result = winpac(&state)
+        .args(["migrate", "git", "--source"])
+        .arg(&source)
+        .arg("--target")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("unsafe link"));
+    assert!(!target.exists());
+    assert!(!state.exists());
+}

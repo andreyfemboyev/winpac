@@ -1,6 +1,6 @@
 [package]
 name = "winpac"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Offline Windows application migration and portable package management"
 license = "MIT"

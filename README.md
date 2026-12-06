@@ -47,7 +47,7 @@ winpac migrate vscode --source 'D:\Users\alex' --target "$env:USERPROFILE" --dry
 winpac migrate vscode --source 'D:\Users\alex' --target "$env:USERPROFILE"
 ```
 
-Run `winpac scan` on native Windows for live uninstall Registry evidence from machine and user views. Registry entries describe installed software. Use the supported application IDs from `list` with `migrate` and `export`. A detected application may have no settings at its supported paths.
+Run `winpac scan` on native Windows for live uninstall Registry evidence from machine and user views. Registry entries describe installed software. Use the supported application IDs from `list` with `migrate` and `export`. A detected application may have no settings at its supported paths. Offline discovery accepts relative file symlinks for executable markers, including Rustup shims. Each hop must stay within the marker’s parent directory, and all directories on the path must be ordinary directories. Unsafe entries are reported on stderr while discovery continues. Migration still rejects symbolic links and reparse points.
 
 Dry runs report creates, authorized replacements, and conflicts. The real operation stops at the planning stage when it sees a different existing file. Pass `--overwrite` after reviewing the conflicts to authorize replacement and keep rollback backups. Files with identical SHA-256 digests are skipped. Successful operations that changed files print a transaction ID.
 

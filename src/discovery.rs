@@ -1,4 +1,4 @@
-use crate::{filesystem, platform};
+use crate::{discovery_marker, filesystem, platform};
 use anyhow::Result;
 use std::path::Path;
 
@@ -124,8 +124,22 @@ pub fn scan(system: Option<&Path>, profile: Option<&Path>) -> Result<Vec<(String
         for app in APPLICATIONS {
             for path in app.markers.iter().chain(app.config).chain(app.config_trees) {
                 let candidate = root.join(filesystem::relative(path)?);
-                if filesystem::inspect(&candidate)?.is_some() {
-                    found.push((app.id.to_owned(), candidate.display().to_string()));
+                let executable_marker = app.markers.contains(path) && path.ends_with(".exe");
+                let evidence = match filesystem::inspect(&candidate) {
+                    Ok(metadata) => {
+                        Ok(metadata.is_some_and(|entry| !executable_marker || entry.is_file()))
+                    }
+                    Err(_) if executable_marker => discovery_marker::exists(&candidate),
+                    Err(error) => Err(error),
+                };
+                match evidence {
+                    Ok(true) => found.push((app.id.to_owned(), candidate.display().to_string())),
+                    Ok(false) => {}
+                    Err(error) => eprintln!(
+                        "scan: skipped {} candidate {}: {error:#}",
+                        app.id,
+                        candidate.display()
+                    ),
                 }
             }
         }
